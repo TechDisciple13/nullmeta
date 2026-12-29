@@ -1,0 +1,69 @@
+# Compile NullMeta.exe sur les serveurs de GitHub à partir du code public,
+# signe une attestation de provenance (Sigstore) et publie la Release.
+# Déclenchement : pousser un tag de version, par exemple  git tag v1.1.0 && git push origin v1.1.0
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write          # créer la Release
+  id-token: write          # obtenir le certificat de signature Sigstore
+  attestations: write      # enregistrer l'attestation
+  artifact-metadata: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Vérifier que le tag correspond à src/version.py
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path src/version.py -Pattern '"([^"]+)"').Matches[0].Groups[1].Value
+          if ("v$version" -ne $env:TAG) { throw "Le tag $env:TAG ne correspond pas à la version $version de src/version.py" }
+
+      - name: Tests
+        run: |
+          python -m pip install -r requirements-dev.txt
+          python -m pytest tests -v
+
+      - name: Compiler NullMeta.exe
+        shell: pwsh
+        run: ./build.ps1
+
+      - name: Empreinte SHA256
+        id: hash
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash dist/NullMeta.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  NullMeta.exe" | Out-File dist/NullMeta.exe.sha256 -Encoding ascii -NoNewline
+          "sha256=$hash" >> $env:GITHUB_OUTPUT
+
+      - name: Attestation de provenance
+        uses: actions/attest@v4
+        with:
+          subject-path: dist/NullMeta.exe
+
+      - name: Notes de version
+        shell: pwsh
+        env:
+          SHA256: ${{ steps.hash.outputs.sha256 }}
+        run: python tools/release_notes.py $env:TAG $env:SHA256 notes.md
+
+      - name: Publier la Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:TAG dist/NullMeta.exe dist/NullMeta.exe.sha256 `
+            --title "NullMeta $($env:TAG.TrimStart('v'))" --notes-file notes.md --verify-tag

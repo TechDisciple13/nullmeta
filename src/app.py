@@ -9,7 +9,8 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from cleaner import SUPPORTED_EXT, CleanError, clean_file
+from cleaner import LEGACY_EXT, SUPPORTED_EXT, CleanError, clean_file, inspect_file
+from version import __version__
 
 try:  # glisser-déposer (facultatif)
     from tkinterdnd2 import DND_FILES, TkinterDnD
@@ -22,10 +23,20 @@ except Exception:  # pragma: no cover
 GREEN = "#1f7a4d"
 
 
+def resource(name: str) -> str:
+    """Chemin d'un fichier fourni avec l'appli (dans le .exe ou dans assets/)."""
+    base = getattr(sys, "_MEIPASS", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets"))
+    return os.path.join(base, name)
+
+
 class App(BaseTk):
     def __init__(self):
         super().__init__()
-        self.title("NullMeta — Zéro métadonnée. Zéro trace.")
+        self.title(f"NullMeta {__version__} — Zéro métadonnée. Zéro trace.")
+        try:
+            self.iconbitmap(resource("nullmeta.ico"))
+        except tk.TclError:
+            pass
         self.geometry("860x600")
         self.minsize(700, 480)
         self.files: list[str] = []
@@ -52,7 +63,9 @@ class App(BaseTk):
         top.pack(fill="x")
         ttk.Label(top, text="NullMeta", style="Title.TLabel").pack(anchor="w")
         hint = ("Supprime l'auteur, la société, les dates, les auteurs des commentaires et "
-                "révisions, les chemins locaux et les données EXIF des fichiers Word, PDF et XML.")
+                "révisions, les chemins locaux et les données EXIF/GPS des fichiers Word, Excel, "
+                "PowerPoint, PDF, XML et des photos JPEG/PNG.\n"
+                "« Inspecter » montre ce qu'un fichier contient, sans rien modifier.")
         if HAS_DND:
             hint += "\nGlissez-déposez vos fichiers ou dossiers dans la liste ci-dessous."
         ttk.Label(top, text=hint, wraplength=820, foreground="#444").pack(anchor="w", pady=(4, 0))
@@ -108,6 +121,8 @@ class App(BaseTk):
         self.progress.pack(side="right", padx=(10, 0))
         self.clean_btn = ttk.Button(bottom, text="Nettoyer", style="Big.TButton", command=self.start)
         self.clean_btn.pack(side="right")
+        self.inspect_btn = ttk.Button(bottom, text="Inspecter", command=self.start_inspect)
+        self.inspect_btn.pack(side="right", padx=(0, 8))
 
         if HAS_DND:
             for widget in (self.tree, self):
@@ -131,7 +146,7 @@ class App(BaseTk):
         ext = os.path.splitext(path)[1].lower()
         if path in self.files:
             return 0
-        if ext not in SUPPORTED_EXT and ext != ".doc":
+        if ext not in SUPPORTED_EXT and ext not in LEGACY_EXT:
             if not quiet:
                 self._write_log(f"Ignoré (format non pris en charge) : {path}\n", "err")
             return 0
@@ -145,7 +160,8 @@ class App(BaseTk):
     def add_files(self):
         paths = filedialog.askopenfilenames(
             title="Choisir les fichiers à nettoyer",
-            filetypes=[("Word, PDF, XML", "*.docx *.docm *.dotx *.dotm *.pdf *.xml"),
+            filetypes=[("Fichiers pris en charge",
+                        " ".join("*" + e for e in sorted(SUPPORTED_EXT))),
                        ("Tous les fichiers", "*.*")])
         self._add_paths(paths)
 
@@ -175,22 +191,40 @@ class App(BaseTk):
             return
         todo = [f for f in self.files if self.tree.set(f, "status") != "Nettoyé ✔"]
         if not todo:
-            messagebox.showinfo("Rien à faire", "Ajoutez d'abord des fichiers Word, PDF ou XML.")
+            messagebox.showinfo("Rien à faire", "Ajoutez d'abord des fichiers à nettoyer.")
             return
         if self.overwrite.get() and not messagebox.askyesno(
                 "Confirmer", f"Les {len(todo)} fichier(s) originaux vont être remplacés par leur "
                              "version nettoyée. Continuer ?"):
             return
+        self._run(todo, inspect=False)
+
+    def start_inspect(self):
+        if self.working:
+            return
+        todo = list(self.tree.selection()) or list(self.files)
+        if not todo:
+            messagebox.showinfo("Rien à faire", "Ajoutez d'abord des fichiers à inspecter.")
+            return
+        self._run(todo, inspect=True)
+
+    def _run(self, todo, inspect):
         self.working = True
         self.clean_btn.state(["disabled"])
+        self.inspect_btn.state(["disabled"])
         self.progress.configure(maximum=len(todo), value=0)
-        threading.Thread(target=self._worker, args=(todo, self.overwrite.get(),
+        if inspect:
+            self._write_log("\n— Inspection (aucun fichier n'est modifié) —\n", "file")
+        threading.Thread(target=self._worker, args=(todo, inspect, self.overwrite.get(),
                                                     self.remove_rsid.get()), daemon=True).start()
 
-    def _worker(self, todo, overwrite, remove_rsid):
+    def _worker(self, todo, inspect, overwrite, remove_rsid):
         for path in todo:
-            self.events.put(("status", path, "En cours…", ""))
+            self.events.put(("status", path, "Analyse…" if inspect else "En cours…", ""))
             try:
+                if inspect:
+                    self.events.put(("inspected", path, None, inspect_file(path, remove_rsid)))
+                    continue
                 dst, report = clean_file(path, overwrite=overwrite, remove_rsid=remove_rsid)
                 self.events.put(("done", path, dst, report))
             except CleanError as exc:
@@ -216,6 +250,16 @@ class App(BaseTk):
                             self._write_log(f"   • {line}\n")
                     else:
                         self._write_log("   • Aucune métadonnée personnelle trouvée\n", "ok")
+                elif kind == "inspected":
+                    n = len(b)
+                    self.tree.set(path, "status", f"À nettoyer : {n} élément(s)" if n else "Déjà propre")
+                    self.tree.item(path, tags=() if n else ("ok",))
+                    self.progress.step(1)
+                    self._write_log(f"\n{os.path.basename(path)}\n", "file")
+                    for line in b:
+                        self._write_log(f"   • {line}\n")
+                    if not n:
+                        self._write_log("   • Aucune métadonnée personnelle trouvée\n", "ok")
                 elif kind == "error":
                     self.tree.set(path, "status", "Échec")
                     self.tree.item(path, tags=("err",))
@@ -224,6 +268,7 @@ class App(BaseTk):
                 elif kind == "finished":
                     self.working = False
                     self.clean_btn.state(["!disabled"])
+                    self.inspect_btn.state(["!disabled"])
                     self._write_log("\nTerminé.\n", "ok")
         except queue.Empty:
             pass
