@@ -1,4 +1,6 @@
-"""NullMeta — moteur de nettoyage des métadonnées : Word (.docx/.docm/.dotx/.dotm), PDF, XML.
+"""NullMeta — moteur de nettoyage des métadonnées.
+
+Formats : Word, Excel, PowerPoint (Office Open XML), PDF, XML, images JPEG/PNG.
 
 Chaque fonction de nettoyage écrit un nouveau fichier et renvoie la liste
 des éléments trouvés puis supprimés (pour affichage dans le journal).
@@ -8,6 +10,8 @@ from __future__ import annotations
 
 import io
 import os
+import posixpath
+import re
 import secrets
 import tempfile
 import zipfile
@@ -15,9 +19,17 @@ import zipfile
 from lxml import etree
 
 WORD_EXT = {".docx", ".docm", ".dotx", ".dotm"}
+EXCEL_EXT = {".xlsx", ".xlsm", ".xltx", ".xltm"}
+PPT_EXT = {".pptx", ".pptm", ".potx", ".potm", ".ppsx", ".ppsm"}
+OOXML_EXT = WORD_EXT | EXCEL_EXT | PPT_EXT
 PDF_EXT = {".pdf"}
 XML_EXT = {".xml"}
-SUPPORTED_EXT = WORD_EXT | PDF_EXT | XML_EXT
+IMAGE_EXT = {".jpg", ".jpeg", ".png"}
+SUPPORTED_EXT = OOXML_EXT | PDF_EXT | XML_EXT | IMAGE_EXT
+LEGACY_EXT = {".doc": ".docx", ".xls": ".xlsx", ".ppt": ".pptx"}
+
+# Date neutre utilisée quand un format exige une date (commentaires Excel/PowerPoint)
+NEUTRAL_DATE = "2000-01-01T00:00:00.000"
 
 
 class CleanError(Exception):
@@ -51,6 +63,14 @@ def _ns(tag) -> str:
     return ""
 
 
+_ALIAS_RE = re.compile(r"^Auteur \d+$")
+
+
+def _is_alias(value: str) -> bool:
+    """Vrai si la valeur est déjà un pseudonyme posé par NullMeta (« Auteur 3 »)."""
+    return bool(_ALIAS_RE.match(value))
+
+
 class AuthorMap:
     """Remplace chaque nom d'auteur par « Auteur 1 », « Auteur 2 »… de façon cohérente."""
 
@@ -70,36 +90,74 @@ class AuthorMap:
 #  Images (EXIF / XMP / IPTC / commentaires)
 # --------------------------------------------------------------------------- #
 
+def _exif_orientation(payload: bytes) -> int | None:
+    """Lit la balise Orientation (0x0112) d'un segment EXIF, sinon None."""
+    try:
+        if not payload.startswith(b"Exif\x00\x00"):
+            return None
+        tiff = payload[6:]
+        order = {b"II": "little", b"MM": "big"}.get(tiff[:2])
+        if order is None:
+            return None
+        ifd = int.from_bytes(tiff[4:8], order)
+        count = int.from_bytes(tiff[ifd:ifd + 2], order)
+        for k in range(count):
+            p = ifd + 2 + 12 * k
+            if int.from_bytes(tiff[p:p + 2], order) == 0x0112:
+                value = int.from_bytes(tiff[p + 8:p + 10], order)
+                return value if 1 <= value <= 8 else None
+    except Exception:
+        return None
+    return None
+
+
+def _minimal_exif(orientation: int) -> bytes:
+    """Segment EXIF ne contenant QUE l'orientation (évite les photos pivotées)."""
+    le = "little"
+    tiff = (b"II*\x00" + (8).to_bytes(4, le) + (1).to_bytes(2, le)
+            + (0x0112).to_bytes(2, le) + (3).to_bytes(2, le) + (1).to_bytes(4, le)
+            + orientation.to_bytes(2, le) + b"\x00\x00" + (0).to_bytes(4, le))
+    payload = b"Exif\x00\x00" + tiff
+    return b"\xff\xe1" + (len(payload) + 2).to_bytes(2, "big") + payload
+
+
 def strip_jpeg(data: bytes) -> tuple[bytes, bool]:
     if data[:2] != b"\xff\xd8":
         return data, False
-    out = bytearray(b"\xff\xd8")
+    kept: list[bytes] = []
+    tail = b""
+    orientation = None
     i, removed, n = 2, False, len(data)
     while i < n:
-        if data[i] != 0xFF:
+        if data[i] != 0xFF or i + 1 >= n:
             return data, False  # structure inattendue : on ne touche à rien
-        marker = data[i + 1] if i + 1 < n else None
-        if marker is None:
-            return data, False
+        marker = data[i + 1]
         if marker == 0xFF:  # octet de remplissage
             i += 1
             continue
-        if marker == 0xDA or marker == 0xD9:  # début des données image / fin
-            out += data[i:]
+        if marker in (0xDA, 0xD9):  # début des données image / fin
+            tail = data[i:]
             break
         if 0xD0 <= marker <= 0xD7 or marker == 0x01:
-            out += data[i:i + 2]
+            kept.append(data[i:i + 2])
             i += 2
             continue
         seglen = int.from_bytes(data[i + 2:i + 4], "big")
         seg = data[i:i + 2 + seglen]
         # APP1 = EXIF/XMP, APP13 = IPTC/Photoshop, COM = commentaire
         if marker in (0xE1, 0xED, 0xFE):
+            if marker == 0xE1 and orientation is None:
+                orientation = _exif_orientation(seg[4:])
             removed = True
         else:
-            out += seg
+            kept.append(seg)
         i += 2 + seglen
-    return bytes(out), removed
+    if not removed:
+        return data, False
+    if orientation and orientation != 1:
+        pos = 1 if kept and kept[0][:2] == b"\xff\xe0" else 0  # après JFIF (APP0)
+        kept.insert(pos, _minimal_exif(orientation))
+    return b"\xff\xd8" + b"".join(kept) + tail, True
 
 
 _PNG_SIG = b"\x89PNG\r\n\x1a\n"
@@ -125,8 +183,30 @@ def strip_png(data: bytes) -> tuple[bytes, bool]:
     return bytes(out), removed
 
 
+def strip_image(name: str, data: bytes) -> tuple[bytes, bool]:
+    low = name.lower()
+    if low.endswith((".jpg", ".jpeg")):
+        return strip_jpeg(data)
+    if low.endswith(".png"):
+        return strip_png(data)
+    return data, False
+
+
+def clean_image(src: str, dst: str) -> list[str]:
+    with open(src, "rb") as fh:
+        data = fh.read()
+    if not (data[:2] == b"\xff\xd8" or data.startswith(_PNG_SIG)):
+        raise CleanError("Image illisible : ce n'est pas un vrai fichier JPEG ou PNG")
+    new, removed = strip_image(src, data)
+    report = ["Données EXIF/GPS, XMP, IPTC et commentaires de l'image"] if removed else []
+    with _atomic_output(dst) as tmp:
+        with open(tmp, "wb") as fh:
+            fh.write(new)
+    return report
+
+
 # --------------------------------------------------------------------------- #
-#  Word (Office Open XML)
+#  Office Open XML : Word, Excel, PowerPoint
 # --------------------------------------------------------------------------- #
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
@@ -241,7 +321,7 @@ def _anonymize_word_xml(root, authors: AuthorMap, remove_rsid: bool, counters: d
             aname = _local(attr)
             if aname == "author":
                 value = el.attrib[attr]
-                if not value.startswith("Auteur "):
+                if not _is_alias(value):
                     el.attrib[attr] = authors.alias(value)
                     changed = True
             elif aname == "initials":
@@ -268,15 +348,147 @@ def _remove_rels(data: bytes, predicate) -> tuple[bytes, list]:
     return (_serialize(root) if removed else data), removed
 
 
-def clean_word(src: str, dst: str, remove_rsid: bool = True) -> list[str]:
+# ---- Excel -----------------------------------------------------------------
+
+def _clean_excel_part(low: str, root, authors: AuthorMap, counters: dict, report: list[str]) -> bool:
+    changed = False
+    if low == "xl/workbook.xml":
+        for el in list(root.iter()):
+            if not isinstance(el.tag, str):
+                continue
+            name = _local(el.tag)
+            if name == "absPath":
+                report.append(f"Chemin complet du fichier sur votre ordinateur : {el.get('url', '')}")
+                choice = el.getparent()
+                choice.remove(el)
+                alt = choice.getparent()
+                if len(choice) == 0 and alt is not None and _local(alt.tag) == "AlternateContent":
+                    if alt.getparent() is not None:
+                        alt.getparent().remove(alt)
+                changed = True
+            elif name == "revisionPtr":
+                report.append("Identifiant de co-édition du classeur")
+                el.getparent().remove(el)
+                changed = True
+
+    if low.startswith("xl/comments"):
+        # Notes classiques : liste des auteurs + nom recopié en gras au début de la note
+        names = []
+        for el in root.iter():
+            if _local(el.tag) == "author" and el.text and not el.text.startswith("tc="):
+                names.append(el.text)
+                el.text = authors.alias(el.text)
+                changed = True
+            elif _local(el.tag) == "author":
+                names.append(None)
+        for comment in root.iter():
+            if _local(comment.tag) != "comment":
+                continue
+            try:
+                original = names[int(comment.get("authorId", "-1"))]
+            except (ValueError, IndexError):
+                original = None
+            if not original:
+                continue
+            for t in comment.iter():
+                if _local(t.tag) == "t" and t.text:
+                    if t.text.startswith(original):
+                        t.text = authors.alias(original) + t.text[len(original):]
+                        changed = True
+                    break
+
+    for el in list(root.iter()):
+        if not isinstance(el.tag, str):
+            continue
+        ename = _local(el.tag)
+        for attr in list(el.attrib):
+            aname = _local(attr)
+            value = el.attrib[attr]
+            if aname in ("refreshedBy", "userName") or (ename == "person" and aname == "displayName") \
+                    or (ename == "userInfo" and aname == "name"):
+                if value and not _is_alias(value):
+                    el.attrib[attr] = authors.alias(value)
+                    changed = True
+            elif ename == "person" and aname in ("userId", "providerId"):
+                del el.attrib[attr]
+                counters["accounts"] += 1
+                changed = True
+            elif aname in ("refreshedDate", "refreshedDateIso"):
+                del el.attrib[attr]
+                counters["dates"] += 1
+                changed = True
+            elif aname == "dT" and value != NEUTRAL_DATE:
+                el.attrib[attr] = NEUTRAL_DATE
+                counters["dates"] += 1
+                changed = True
+    return changed
+
+
+# ---- PowerPoint ------------------------------------------------------------
+
+def _clean_ppt_part(low: str, root, authors: AuthorMap, counters: dict) -> bool:
+    changed = False
+    for el in list(root.iter()):
+        if not isinstance(el.tag, str):
+            continue
+        ename = _local(el.tag)
+        for attr in list(el.attrib):
+            aname = _local(attr)
+            value = el.attrib[attr]
+            if ename in ("cmAuthor", "author") and aname == "name":
+                if value and not _is_alias(value):
+                    el.attrib[attr] = authors.alias(value)
+                    changed = True
+            elif ename in ("cmAuthor", "author") and aname == "initials":
+                el.attrib[attr] = "A"
+                changed = True
+            elif ename == "author" and aname == "userId":
+                el.attrib[attr] = el.get("name", "Auteur")
+                counters["accounts"] += 1
+                changed = True
+            elif ename == "author" and aname == "providerId":
+                el.attrib[attr] = "None"
+                changed = True
+            elif (ename == "cm" and aname == "dt") or (ename in ("cm", "reply") and aname == "created"):
+                if value != NEUTRAL_DATE:
+                    el.attrib[attr] = NEUTRAL_DATE
+                    counters["dates"] += 1
+                    changed = True
+    return changed
+
+
+# ---- Paquet Office (commun à Word, Excel, PowerPoint) ---------------------
+
+# Parties supprimées entièrement (avec leur relation et leur type de contenu)
+DROP_PARTS = {
+    "docprops/custom.xml",
+    "ppt/revisioninfo.xml",  # identifiant unique de votre installation d'Office
+}
+
+
+def _rels_base(rels_name: str) -> str:
+    # "ppt/_rels/presentation.xml.rels" -> "ppt/" ; "_rels/.rels" -> ""
+    folder = rels_name.rsplit("_rels/", 1)[0]
+    return folder
+
+
+def _resolve(base: str, target: str) -> str:
+    if target.startswith("/"):
+        return target.lstrip("/")
+    return posixpath.normpath(posixpath.join(base, target))
+
+
+def clean_ooxml(src: str, dst: str, remove_rsid: bool = True) -> list[str]:
     report: list[str] = []
+    ext = os.path.splitext(src)[1].lower()
+    kind = "Word" if ext in WORD_EXT else "Excel" if ext in EXCEL_EXT else "PowerPoint"
     try:
         zin = zipfile.ZipFile(src)
     except zipfile.BadZipFile:
-        raise CleanError("Fichier Word invalide ou ancien format .doc (enregistrez-le en .docx)")
+        raise CleanError(f"Fichier {kind} invalide, ou protégé par mot de passe (retirez la protection d'abord)")
 
     authors = AuthorMap()
-    counters = {"dates": 0, "rsid": 0, "presence": 0}
+    counters = {"dates": 0, "rsid": 0, "presence": 0, "accounts": 0}
     images_cleaned = 0
     parts: dict[str, bytes] = {}
     order: list[zipfile.ZipInfo] = zin.infolist()
@@ -286,50 +498,68 @@ def clean_word(src: str, dst: str, remove_rsid: bool = True) -> list[str]:
             raise CleanError("Document protégé par mot de passe : retirez la protection d'abord")
         for info in order:
             parts[info.filename] = zin.read(info.filename)
+    if "[Content_Types].xml" not in parts:
+        raise CleanError(f"Fichier {kind} invalide (structure Office introuvable)")
 
     drop: set[str] = set()
 
     for name, data in list(parts.items()):
         low = name.lower()
-        if low == "docprops/core.xml":
-            parts[name] = _clean_core(data, report)
-        elif low == "docprops/app.xml":
-            parts[name] = _clean_app(data, report)
-        elif low == "docprops/custom.xml":
-            root = _parse(data)
-            for prop in root:
-                val = "".join(prop.itertext()).strip()
-                report.append(f"Propriété personnalisée « {prop.get('name')} » : {val}")
-            drop.add(name)
-        elif low.startswith("word/") and low.endswith(".xml") and "/_rels/" not in low:
-            root = _parse(data)
-            changed = _anonymize_word_xml(root, authors, remove_rsid, counters)
-            if low == "word/settings.xml":
-                _clean_settings(root, report, remove_rsid)
-                changed = True
-            if changed:
-                parts[name] = _serialize(root)
-        elif low.startswith("word/media/"):
-            if low.endswith((".jpg", ".jpeg")):
-                new, removed = strip_jpeg(data)
-            elif low.endswith(".png"):
-                new, removed = strip_png(data)
-            else:
-                new, removed = data, False
-            if removed:
-                parts[name] = new
-                images_cleaned += 1
+        is_xml = low.endswith(".xml") and "/_rels/" not in low
+        try:
+            if low == "docprops/core.xml":
+                parts[name] = _clean_core(data, report)
+            elif low == "docprops/app.xml":
+                parts[name] = _clean_app(data, report)
+            elif low in DROP_PARTS:
+                if low == "docprops/custom.xml":
+                    for prop in _parse(data):
+                        val = "".join(prop.itertext()).strip()
+                        report.append(f"Propriété personnalisée « {prop.get('name')} » : {val}")
+                else:
+                    report.append("Identifiant de votre installation d'Office (revisionInfo)")
+                drop.add(name)
+            elif "/media/" in low:
+                new, removed = strip_image(low, data)
+                if removed:
+                    parts[name] = new
+                    images_cleaned += 1
+            elif is_xml and low.startswith("word/"):
+                root = _parse(data)
+                changed = _anonymize_word_xml(root, authors, remove_rsid, counters)
+                if low == "word/settings.xml":
+                    _clean_settings(root, report, remove_rsid)
+                    changed = True
+                if changed:
+                    parts[name] = _serialize(root)
+            elif is_xml and low.startswith("xl/"):
+                root = _parse(data)
+                if _clean_excel_part(low, root, authors, counters, report):
+                    parts[name] = _serialize(root)
+            elif is_xml and low.startswith("ppt/"):
+                root = _parse(data)
+                if _clean_ppt_part(low, root, authors, counters):
+                    parts[name] = _serialize(root)
+        except etree.XMLSyntaxError:
+            continue  # partie non XML ou corrompue : laissée intacte
 
-    # Relations : propriétés personnalisées et modèle attaché (chemin local)
+    # Relations vers les parties supprimées et modèle attaché (chemin local)
     for name in list(parts):
-        if not name.endswith(".rels"):
+        if not name.endswith(".rels") or name in drop:
             continue
-        new, removed = _remove_rels(
+        base = _rels_base(name)
+        parts[name], _ = _remove_rels(
             parts[name],
-            lambda t, target, mode: t.endswith("/custom-properties")
+            lambda t, target, mode: (mode != "External" and _resolve(base, target) in drop)
             or (t.endswith("/attachedTemplate") and mode == "External"),
         )
-        parts[name] = new
+
+    # Fichiers de relations des parties supprimées
+    for name in list(drop):
+        folder, _, leaf = name.rpartition("/")
+        rels = f"{folder}/_rels/{leaf}.rels" if folder else f"_rels/{leaf}.rels"
+        if rels in parts:
+            drop.add(rels)
 
     if drop:
         ct = _parse(parts["[Content_Types].xml"])
@@ -339,11 +569,12 @@ def clean_word(src: str, dst: str, remove_rsid: bool = True) -> list[str]:
         parts["[Content_Types].xml"] = _serialize(ct)
 
     for original, alias in authors.names.items():
-        report.append(f"Auteur de révision/commentaire « {original} » → « {alias} »")
-    if counters["presence"]:
-        report.append(f"Comptes utilisateurs liés aux commentaires (e-mail) : {counters['presence']}")
+        report.append(f"Auteur de commentaire/révision « {original} » → « {alias} »")
+    if counters["presence"] or counters["accounts"]:
+        report.append(f"Comptes utilisateurs liés aux commentaires (e-mail, identifiant) : "
+                      f"{counters['presence'] + counters['accounts']}")
     if counters["dates"]:
-        report.append(f"Dates des révisions/commentaires : {counters['dates']}")
+        report.append(f"Dates des commentaires/révisions : {counters['dates']}")
     if counters["rsid"]:
         report.append(f"Marqueurs d'édition rsid : {counters['rsid']}")
     if images_cleaned:
@@ -360,6 +591,9 @@ def clean_word(src: str, dst: str, remove_rsid: bool = True) -> list[str]:
                 zi.external_attr = 0
                 zout.writestr(zi, parts[info.filename])
     return report
+
+
+clean_word = clean_ooxml  # compatibilité v1.0
 
 
 # --------------------------------------------------------------------------- #
@@ -492,7 +726,7 @@ def clean_xml(src: str, dst: str) -> list[str]:
             aname = _local(attr).lower()
             if aname == "author":
                 value = el.attrib[attr]
-                if value and not value.startswith("Auteur "):
+                if value and not _is_alias(value):
                     el.attrib[attr] = authors.alias(value)
             elif aname in XML_PERSONAL:
                 if el.attrib[attr]:
@@ -568,17 +802,34 @@ def output_path(src: str, overwrite: bool) -> str:
     return f"{base}_clean{ext}"
 
 
-def clean_file(src: str, overwrite: bool = False, remove_rsid: bool = True) -> tuple[str, list[str]]:
+def _clean_to(src: str, dst: str, remove_rsid: bool) -> list[str]:
     ext = os.path.splitext(src)[1].lower()
+    if ext in OOXML_EXT:
+        return clean_ooxml(src, dst, remove_rsid=remove_rsid)
+    if ext in PDF_EXT:
+        return clean_pdf(src, dst)
+    if ext in XML_EXT:
+        return clean_xml(src, dst)
+    if ext in IMAGE_EXT:
+        return clean_image(src, dst)
+    if ext in LEGACY_EXT:
+        raise CleanError(f"Ancien format {ext} non pris en charge : enregistrez-le en {LEGACY_EXT[ext]}")
+    raise CleanError(f"Format {ext or '(sans extension)'} non pris en charge")
+
+
+def clean_file(src: str, overwrite: bool = False, remove_rsid: bool = True) -> tuple[str, list[str]]:
+    """Nettoie `src` et renvoie (chemin du fichier produit, éléments supprimés)."""
     dst = output_path(src, overwrite)
-    if ext in WORD_EXT:
-        report = clean_word(src, dst, remove_rsid=remove_rsid)
-    elif ext in PDF_EXT:
-        report = clean_pdf(src, dst)
-    elif ext in XML_EXT:
-        report = clean_xml(src, dst)
-    elif ext == ".doc":
-        raise CleanError("Ancien format .doc non pris en charge : enregistrez-le en .docx")
-    else:
-        raise CleanError(f"Format {ext or '(sans extension)'} non pris en charge")
-    return dst, report
+    return dst, _clean_to(src, dst, remove_rsid)
+
+
+def inspect_file(src: str, remove_rsid: bool = True) -> list[str]:
+    """Liste les métadonnées présentes, sans modifier le fichier d'origine.
+
+    Le nettoyage est simulé dans un dossier temporaire, aussitôt effacé.
+    """
+    with tempfile.TemporaryDirectory(prefix="nullmeta_") as tmp:
+        dst = os.path.join(tmp, "apercu" + os.path.splitext(src)[1].lower())
+        report = _clean_to(src, dst, remove_rsid)
+    # Ces lignes décrivent une action du nettoyage, pas une donnée trouvée
+    return [r for r in report if not r.startswith("Identifiant unique du fichier régénéré")]
